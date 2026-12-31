@@ -47,7 +47,13 @@ __aicore__ inline constexpr GmFormat GetQueryGmFormat()
 TEMPLATES_DEF
 class MqsmlaCsaBlockCube {
 public:
+    using Schedule = CsaSchedule<TEMPLATE_INTF_ARGS>;
+    static constexpr bool kMode1Csa = Schedule::kMode1Csa;
+    using RunInfo = typename std::conditional<kMode1Csa, regbaseutil::CsaTileState, regbaseutil::RunInfo>::type;
     /* =================编译期常量的基本块信息================= */
+    static constexpr bool kPackOutput = kMode1Csa && CV_RATIO == 1;
+    // FP32 offset of the accumulator after the two PV slots and the QK slot.
+    static constexpr uint32_t kAccOffset = 3U * 64U * 128U;
     static constexpr uint32_t s1BaseSize = 64;
     static constexpr uint32_t s2BaseSize = 128;
     static constexpr uint32_t dBaseSize = 512;
@@ -62,6 +68,76 @@ public:
                                          __gm__ uint8_t* query);
     __aicore__ inline void InitCubeInput(__gm__ uint8_t* cuSeqlensQ, __gm__ uint8_t* sequsedQ,
                                          const ConstInfo& constInfo);
+    // Single Q buffer. The last QK issues MTE1_MTE2 when the last Q read
+    // has retired. Its successor can start DMA before the previous PV drains.
+    static constexpr bool kEarlyQuery = IS_SPLIT_G && kMode1Csa;
+    __aicore__ inline void PrimeQuery(RunInfo& runInfo, ConstInfo& constInfo)
+    {
+        if constexpr (kEarlyQuery) {
+            if (runInfo.s2LoopCount == 0) {
+                CalcS1Coord(runInfo, constInfo);
+                Buffer<BufferType::L1> inputLeftBuf;
+                inputLeftBuf = l1QBuffers.Get();
+                inputLeftBuf.Wait<HardEvent::MTE1_MTE2>(); // 占用L1A
+                LocalTensor<Q_T> inputLeftTensor = inputLeftBuf.GetTensor<Q_T>();
+
+                uint64_t gmOffset = this->queryGm.offsetCalculator.GetOffset(runInfo.boIdx, runInfo.n2oIdx, runInfo.goIdx,
+                                                                             coordInfo[runInfo.taskIdMod3].s1Coord, 0);
+                CopyToL1Nd2Nz<Q_T>(inputLeftTensor, this->queryGm.gmTensor[gmOffset], runInfo.mRealSize, constInfo.dSize,
+                                   constInfo.mm1Ka);
+
+                inputLeftBuf.Set<HardEvent::MTE2_MTE1>(); // 通知
+            }
+        }
+    }
+    // Split-G uses three L1 slots. Issue KV[t] before PV[t-2]; MTE1 must
+    // release PV[t-3] before the new KV can occupy the same slot.
+    static constexpr uint32_t kHeadDepth = 128U;
+    __aicore__ inline bool HasDepthPrefix(const RunInfo& r, const ConstInfo& info) const
+    {
+        return kMode1Csa && IS_SPLIT_G && r.s2RealSize == 128 &&
+               r.mRealSize == 64 && info.dSize == 512;
+    }
+    __aicore__ inline void PrefetchRight(
+        Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD>& inputRightBuf,
+        Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD>& v0ResGm, RunInfo& runInfo, ConstInfo& constInfo)
+    {
+        LocalTensor<Q_T> dst = inputRightBuf.GetTensor<Q_T>();
+        v0ResGm.WaitCrossCore(); // N1 > 64 时出核，v0将kv直接搬运至GM
+        CrossCoreSetFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+        // The new Q only needs the prior QK to have freed its L1 slot.
+        PrimeQuery(runInfo, constInfo);
+        // Announce the GM half before waiting for the prior PV to release L1.
+        WaitFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[runInfo.taskIdMod3]);
+        GlobalTensor<Q_T> src = v0ResGm.template GetTensor<Q_T>();
+        if (kMode1Csa && IS_SPLIT_G && runInfo.s2RealSize == 128 && constInfo.dSize == 512) {
+            // panel numbers 0/1 and 2/3 belong to distinct producers.
+            const uint32_t owner = (GetBlockIdx() & 1U) << 1U;
+            const uint32_t twist = 0U;
+            DataCopyParams part{32, 32, 0, 96};
+            DataCopy(dst[(owner ^ 0U) * 512U], src[(owner ^ 0U ^ twist) * 16384U], part);
+            DataCopy(dst[(owner ^ 1U) * 512U], src[(owner ^ 1U ^ twist) * 16384U], part);
+            CrossCoreWaitFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+            if (HasDepthPrefix(runInfo, constInfo)) {
+                DataCopyParams head{kHeadDepth / 16U, 32, 0, 96};
+                DataCopyParams tail{32U - kHeadDepth / 16U, 32, 0, 96};
+                DataCopy(dst[(owner ^ 2U) * 512U], src[(owner ^ 2U) * 16384U], head);
+                DataCopy(dst[(owner ^ 3U) * 512U], src[(owner ^ 3U) * 16384U], head);
+                SetFlag<HardEvent::MTE2_MTE1>(depthReady);
+                DataCopy(dst[(owner ^ 2U) * 512U + 128U * kHeadDepth],
+                         src[(owner ^ 2U) * 16384U + 32U * kHeadDepth], tail);
+                DataCopy(dst[(owner ^ 3U) * 512U + 128U * kHeadDepth],
+                         src[(owner ^ 3U) * 16384U + 32U * kHeadDepth], tail);
+            } else {
+                DataCopy(dst[(owner ^ 2U) * 512U], src[(owner ^ 2U ^ twist) * 16384U], part);
+                DataCopy(dst[(owner ^ 3U) * 512U], src[(owner ^ 3U ^ twist) * 16384U], part);
+            }
+        } else {
+            CrossCoreWaitFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+            DataCopy(dst, src, Align16Func(runInfo.s2RealSize) * constInfo.dSize);
+        }
+        SetFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
+    }
     __aicore__ inline void IterateBmm1(Buffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH>& output,
                                        Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD>& inputRightBuf,
                                        Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD>& v0ResGm,
@@ -100,6 +176,54 @@ private:
 
     /* =====================运行时变量==================== */
     CubeCoordInfo coordInfo[3];
+    // A single extra event suffices. Each QK consumes the prefix before
+    // the next PrefetchRight, including across Q boundaries.
+    TEventID depthReady;
+
+    static constexpr bool kStreamPv = kMode1Csa && IS_SPLIT_G && CV_RATIO == 1 &&
+                                      IsSameType<Q_T, bfloat16_t>::value;
+    static constexpr uint32_t kPvPrefix = 2U;
+    struct PvTickets {
+        TEventID ready[2];
+        uint32_t next = 0;
+    };
+    struct NoTickets {};
+    typename std::conditional<kStreamPv, PvTickets, NoTickets>::type pvTickets;
+
+    // Same transposes, load order and output offsets as MatmulN on a full
+    // BF16 64x128 by 128x512 block. The four products occupy independent
+    // 32 KiB quarters of a single L0C slot. Only the prefix gains a new fence.
+    __aicore__ inline void FullPv(const LocalTensor<Q_T>& left, const LocalTensor<Q_T>& right,
+                                  const LocalTensor<T>& result, const MMParam& param, TEventID prefix)
+    {
+        auto a = mmL0ABuffers.Get();
+        a.template Wait<HardEvent::M_MTE1>();
+        LocalTensor<Q_T> lhs = a.template GetTensor<Q_T>();
+        fa_base_matmul::LoadDataToL0A(lhs, left, param, 0, 128, 64);
+#pragma unroll
+        for (uint32_t n = 0; n < 4; ++n) {
+            auto b = mmL0BBuffers.Get();
+            b.template Wait<HardEvent::M_MTE1>();
+            LocalTensor<Q_T> rhs = b.template GetTensor<Q_T>();
+            fa_base_matmul::LoadDataToL0B(rhs, right, param, n * (128U * 128U), 128, 128, 1);
+            b.template Set<HardEvent::MTE1_M>();
+            b.template Wait<HardEvent::MTE1_M>();
+            MmadParams m;
+            m.m = 64;
+            m.n = 128;
+            m.k = 128;
+            m.cmatrixInitVal = param.isOutKFisrt;
+            m.cmatrixSource = false;
+            m.unitFlag = param.unitFlag;
+            Mmad(result[n * (64U * 128U)], lhs, rhs, m);
+            b.template Set<HardEvent::M_MTE1>();
+            if (n + 1U == kPvPrefix) {
+                SetFlag<HardEvent::M_FIX>(prefix);
+            }
+        }
+        a.template Set<HardEvent::M_MTE1>();
+    }
+
     TEventID mte1ToMte2Id[3];
     TEventID mte2ToMte1Id[3];
     /* =====================LocalBuffer变量==================== */
@@ -143,6 +267,13 @@ __aicore__ inline void MqsmlaCsaBlockCube<TEMPLATE_ARGS>::InitCubeInput(__gm__ u
             mte1ToMte2Id[NUM_0] = GetTPipePtr()->AllocEventID<HardEvent::MTE2_MTE1>();
             mte1ToMte2Id[NUM_1] = GetTPipePtr()->AllocEventID<HardEvent::MTE2_MTE1>();
             mte1ToMte2Id[NUM_2] = GetTPipePtr()->AllocEventID<HardEvent::MTE2_MTE1>();
+            if constexpr (kMode1Csa) {
+                depthReady = GetTPipePtr()->AllocEventID<HardEvent::MTE2_MTE1>();
+                if constexpr (kStreamPv) {
+                    pvTickets.ready[0] = GetTPipePtr()->AllocEventID<HardEvent::M_FIX>();
+                    pvTickets.ready[1] = GetTPipePtr()->AllocEventID<HardEvent::M_FIX>();
+                }
+            }
             mte2ToMte1Id[NUM_0] = GetTPipePtr()->AllocEventID<HardEvent::MTE1_MTE2>();
             mte2ToMte1Id[NUM_1] = GetTPipePtr()->AllocEventID<HardEvent::MTE1_MTE2>();
             mte2ToMte1Id[NUM_2] = GetTPipePtr()->AllocEventID<HardEvent::MTE1_MTE2>();
@@ -159,6 +290,10 @@ __aicore__ inline void MqsmlaCsaBlockCube<TEMPLATE_ARGS>::FreeEvent()
     mmL0ABuffers.Uninit(l0aBufferManager);
     mmL0BBuffers.Uninit(l0bBufferManager);
     mmL0CBuffers.Uninit(l0cBufferManager);
+    if constexpr (kStreamPv) {
+        GetTPipePtr()->ReleaseEventID<HardEvent::M_FIX>(pvTickets.ready[0]);
+        GetTPipePtr()->ReleaseEventID<HardEvent::M_FIX>(pvTickets.ready[1]);
+    }
     if constexpr (IS_SPLIT_G) {
         WaitFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[NUM_0]);
         WaitFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[NUM_1]);
@@ -219,7 +354,10 @@ __aicore__ inline void MqsmlaCsaBlockCube<TEMPLATE_ARGS>::IterateBmm1(
     Buffer<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD>& inputRightBuf,
     Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD>& v0ResGm, RunInfo& runInfo, ConstInfo& constInfo)
 {
-    CalcS1Coord(runInfo, constInfo);
+    // On Split-G, PrimeQuery already computed the coordinate before DMA.
+    if constexpr (!kEarlyQuery) {
+        CalcS1Coord(runInfo, constInfo);
+    }
     IterateBmm1CSA(outputBuf, inputRightBuf, v0ResGm, runInfo, constInfo);
 }
 
@@ -243,39 +381,51 @@ __aicore__ inline void MqsmlaCsaBlockCube<TEMPLATE_ARGS>::IterateBmm1CSA(
     // 左矩阵复用，S2的第一次循环加载左矩阵
     // 加载左矩阵到L1, 全载
     // query对ori_kv, cmp_kv都一样，无需区分
-    if (unlikely(runInfo.s2LoopCount == 0)) { // sOuter循环第一个基本块：搬运Q
-        inputLeftBuf = l1QBuffers.Get();
-        inputLeftBuf.Wait<HardEvent::MTE1_MTE2>(); // 占用L1A
-        LocalTensor<Q_T> inputLeftTensor = inputLeftBuf.GetTensor<Q_T>();
-
-        uint64_t gmOffset = this->queryGm.offsetCalculator.GetOffset(runInfo.boIdx, runInfo.n2oIdx, runInfo.goIdx,
-                                                                     coordInfo[runInfo.taskIdMod3].s1Coord, 0);
-        CopyToL1Nd2Nz<Q_T>(inputLeftTensor, this->queryGm.gmTensor[gmOffset], runInfo.mRealSize, constInfo.dSize,
-                           constInfo.mm1Ka);
-
-        inputLeftBuf.Set<HardEvent::MTE2_MTE1>(); // 通知
-    } else {                                      // 非S2的第一次循环直接复用Q
+    if constexpr (kEarlyQuery) {
         inputLeftBuf = l1QBuffers.GetPre();
-        // 左矩阵复用时，sinner循环内不需要MTE2同步等待
-        inputLeftBuf.Set<HardEvent::MTE2_MTE1>(); // 通知
+    } else {
+        if (unlikely(runInfo.s2LoopCount == 0)) { // sOuter循环第一个基本块：搬运Q
+            inputLeftBuf = l1QBuffers.Get();
+            inputLeftBuf.Wait<HardEvent::MTE1_MTE2>(); // 占用L1A
+            LocalTensor<Q_T> inputLeftTensor = inputLeftBuf.GetTensor<Q_T>();
+
+            uint64_t gmOffset = this->queryGm.offsetCalculator.GetOffset(runInfo.boIdx, runInfo.n2oIdx, runInfo.goIdx,
+                                                                         coordInfo[runInfo.taskIdMod3].s1Coord, 0);
+            CopyToL1Nd2Nz<Q_T>(inputLeftTensor, this->queryGm.gmTensor[gmOffset], runInfo.mRealSize, constInfo.dSize,
+                               constInfo.mm1Ka);
+
+            inputLeftBuf.Set<HardEvent::MTE2_MTE1>(); // 通知
+        } else {                                      // 非S2的第一次循环直接复用Q
+            inputLeftBuf = l1QBuffers.GetPre();
+            // 左矩阵复用时，sinner循环内不需要MTE2同步等待
+            inputLeftBuf.Set<HardEvent::MTE2_MTE1>(); // 通知
+        }
     }
 
     if constexpr (IS_SPLIT_G) {
-        WaitFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[runInfo.taskIdMod3]);
-        LocalTensor<Q_T> dst = inputRightBuf.GetTensor<Q_T>();
-        v0ResGm.WaitCrossCore(); // N1 > 64 时出核，v0将kv直接搬运至GM
-        CrossCoreSetFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
-        CrossCoreWaitFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
-        GlobalTensor<Q_T> v0ResGmTensor = v0ResGm.template GetTensor<Q_T>();
-        DataCopy(dst, v0ResGmTensor, Align16Func(runInfo.s2RealSize) * constInfo.dSize);
-        SetFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
-        WaitFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
+        if constexpr (!kMode1Csa) {
+            WaitFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[runInfo.taskIdMod3]);
+            LocalTensor<Q_T> dst = inputRightBuf.GetTensor<Q_T>();
+            v0ResGm.WaitCrossCore(); // N1 > 64 时出核，v0将kv直接搬运至GM
+            CrossCoreSetFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+            CrossCoreWaitFlag<0, PIPE_MTE2>(crossCoreMte2SyncFlagId);
+            GlobalTensor<Q_T> v0ResGmTensor = v0ResGm.template GetTensor<Q_T>();
+            DataCopy(dst, v0ResGmTensor, Align16Func(runInfo.s2RealSize) * constInfo.dSize);
+            SetFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
+        }
+        if (HasDepthPrefix(runInfo, constInfo)) {
+            WaitFlag<HardEvent::MTE2_MTE1>(depthReady);
+        } else {
+            WaitFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
+        }
     } else {
         // N1 < 64时不出核，v0将kv直接搬运至L1
         inputRightBuf.WaitCrossCore();
     }
 
-    inputLeftBuf.Wait<HardEvent::MTE2_MTE1>(); // 等待L1A
+    if (!kEarlyQuery || runInfo.s2LoopCount == 0) {
+        inputLeftBuf.Wait<HardEvent::MTE2_MTE1>();
+    }
     Buffer<BufferType::L0C> mm1ResL0C = mmL0CBuffers.Get();
     mm1ResL0C.Wait<HardEvent::FIX_M>(); // 占用
     MMParam param = {
@@ -285,9 +435,24 @@ __aicore__ inline void MqsmlaCsaBlockCube<TEMPLATE_ARGS>::IterateBmm1CSA(
         0,                                         // isLeftTranspose
         1                                          // isRightTranspose
     };
-    MatmulK<Q_T, Q_T, T, s2BaseSize, s1BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
-        inputRightBuf.GetTensor<Q_T>(), inputLeftBuf.GetTensor<Q_T>(), mmL0ABuffers, mmL0BBuffers,
-        mm1ResL0C.GetTensor<T>(), param);
+    if (HasDepthPrefix(runInfo, constInfo)) {
+        // Keep MMAD's original 128-element K steps and the same L0C tile.
+        // Do not release Q, FIX, or any PV input until the suffix is done.
+        param.singleK = kHeadDepth;
+        MatmulK<Q_T, Q_T, T, s2BaseSize, s1BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
+            inputRightBuf.GetTensor<Q_T>(), inputLeftBuf.GetTensor<Q_T>(), mmL0ABuffers, mmL0BBuffers,
+            mm1ResL0C.GetTensor<T>(), param);
+        WaitFlag<HardEvent::MTE2_MTE1>(mte1ToMte2Id[runInfo.taskIdMod3]);
+        param.singleK = 512U - kHeadDepth;
+        param.isOutKFisrt = false;
+        MatmulK<Q_T, Q_T, T, s2BaseSize, s1BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
+            inputRightBuf.GetTensor<Q_T>()[128U * kHeadDepth], inputLeftBuf.GetTensor<Q_T>()[64U * kHeadDepth], mmL0ABuffers, mmL0BBuffers,
+            mm1ResL0C.GetTensor<T>(), param);
+    } else {
+        MatmulK<Q_T, Q_T, T, s2BaseSize, s1BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
+            inputRightBuf.GetTensor<Q_T>(), inputLeftBuf.GetTensor<Q_T>(), mmL0ABuffers, mmL0BBuffers,
+            mm1ResL0C.GetTensor<T>(), param);
+    }
     if (unlikely(runInfo.s2LoopCount == runInfo.s2LoopLimit)) {
         inputLeftBuf.Set<HardEvent::MTE1_MTE2>(); // 释放L1A
     }
@@ -326,14 +491,32 @@ __aicore__ inline void MqsmlaCsaBlockCube<TEMPLATE_ARGS>::IterateBmm2CSA(
         1,                                         // isLeftTranspose
         0                                          // isRightTranspose
     };
-    MatmulN<Q_T, Q_T, T, s1BaseSize, s2BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
-        inputLeftBuf.GetTensor<Q_T>(), inputRightBuf.GetTensor<Q_T>(), mmL0ABuffers, mmL0BBuffers,
-        mm2ResL0C.GetTensor<T>(), param);
+    const bool early = kStreamPv && param.singleM == 64U && param.singleK == 128U && param.singleN == 512U;
+    TEventID ticket = 0;
+    if constexpr (kStreamPv) {
+        if (early) {
+            // At most two L0C slots can be live. By the third streamed PV,
+            // FIFO FIX has drained the first slot and consumed its ticket.
+            ticket = pvTickets.ready[pvTickets.next];
+            pvTickets.next ^= 1U;
+            FullPv(inputLeftBuf.GetTensor<Q_T>(), inputRightBuf.GetTensor<Q_T>(), mm2ResL0C.GetTensor<T>(),
+                   param, ticket);
+        }
+    }
+    if (!early) {
+        MatmulN<Q_T, Q_T, T, s1BaseSize, s2BaseSize, dBaseMatmulSize, ABLayout::MK, ABLayout::KN>(
+            inputLeftBuf.GetTensor<Q_T>(), inputRightBuf.GetTensor<Q_T>(), mmL0ABuffers, mmL0BBuffers,
+            mm2ResL0C.GetTensor<T>(), param);
+    }
     if constexpr (IS_SPLIT_G) {
         SetFlag<HardEvent::MTE1_MTE2>(mte2ToMte1Id[runInfo.taskIdMod3]);
     }
     mm2ResL0C.Set<HardEvent::M_FIX>();                     // 通知
-    mm2ResL0C.Wait<HardEvent::M_FIX>();                    // 等待
+    if (early) {
+        WaitFlag<HardEvent::M_FIX>(ticket);
+    } else {
+        mm2ResL0C.Wait<HardEvent::M_FIX>();
+    }
     FixpipeParamsC310<CO2Layout::ROW_MAJOR> fixpipeParams; // L0C→UB
     fixpipeParams.nSize =
         Align8Func(constInfo.dSizeV /
@@ -351,26 +534,54 @@ __aicore__ inline void MqsmlaCsaBlockCube<TEMPLATE_ARGS>::IterateBmm2CSA(
     fixpipeParams.params.dstNdStride = 0;
     // MatmulN packs L0C segments using the actual M aligned to 16 rows.
     const uint32_t resultSegmentStride = Align16Func(runInfo.mRealSize) * (constInfo.dSizeV / NUM_4);
-    outputBuf.WaitCrossCore();
-    Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf.template GetTensor<T>(),
-                                        mm2ResL0C.GetTensor<T>(resultSegmentStride * 0),
-                                        fixpipeParams); // 将matmul结果从L0C搬运到UB
-    outputBuf.SetCrossCore();
-    outputBuf1.WaitCrossCore();
-    Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf1.template GetTensor<T>(),
-                                        mm2ResL0C.GetTensor<T>(resultSegmentStride * NUM_1),
-                                        fixpipeParams); // 将matmul结果从L0C搬运到UB
-    outputBuf1.SetCrossCore();
-    outputBuf.WaitCrossCore();
-    Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf.template GetTensor<T>(),
-                                        mm2ResL0C.GetTensor<T>(resultSegmentStride * NUM_2),
-                                        fixpipeParams); // 将matmul结果从L0C搬运到UB
-    outputBuf.SetCrossCore();
-    outputBuf1.WaitCrossCore();
-    Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf1.template GetTensor<T>(),
-                                        mm2ResL0C.GetTensor<T>(resultSegmentStride * NUM_3),
-                                        fixpipeParams); // 将matmul结果从L0C搬运到UB
-    outputBuf1.SetCrossCore();
+    if (kPackOutput && runInfo.s2LoopCount == 0 && runInfo.s2LoopLimit > 0 &&
+        !runInfo.isCrossCoreSplit && runInfo.mRealSize == 64 && runInfo.vec2MBaseSize == 64 && constInfo.dSizeV == 512) {
+        // Split-G holds slot 1 from the seed through the second tile.
+        // FIX is ordered, so the second tile also makes the seed visible.
+        if constexpr (!IS_SPLIT_G) {
+            outputBuf.WaitCrossCore();
+        }
+        outputBuf1.WaitCrossCore();
+        if (early) {
+            mm2ResL0C.Wait<HardEvent::M_FIX>();
+        }
+        fixpipeParams.nSize = 512;
+        fixpipeParams.dstStride = 512;
+        Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf.template GetTensor<T>(kAccOffset),
+                                             mm2ResL0C.GetTensor<T>(), fixpipeParams);
+        if constexpr (!IS_SPLIT_G) {
+            outputBuf.SetCrossCore();
+            outputBuf1.SetCrossCore();
+        }
+    } else {
+        outputBuf.WaitCrossCore();
+        Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf.template GetTensor<T>(),
+                                            mm2ResL0C.GetTensor<T>(resultSegmentStride * 0),
+                                            fixpipeParams); // 将matmul结果从L0C搬运到UB
+        outputBuf.SetCrossCore();
+        if (!(IS_SPLIT_G && kPackOutput && runInfo.s2LoopCount == 1 && runInfo.s2LoopLimit > 0 &&
+        !runInfo.isCrossCoreSplit && runInfo.mRealSize == 64 && runInfo.vec2MBaseSize == 64 && constInfo.dSizeV == 512)) {
+            outputBuf1.WaitCrossCore();
+        }
+        Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf1.template GetTensor<T>(),
+                                            mm2ResL0C.GetTensor<T>(resultSegmentStride * NUM_1),
+                                            fixpipeParams); // 将matmul结果从L0C搬运到UB
+        outputBuf1.SetCrossCore();
+        if (early) {
+            // The last two quarters remain protected by the full Matmul fence.
+            mm2ResL0C.Wait<HardEvent::M_FIX>();
+        }
+        outputBuf.WaitCrossCore();
+        Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf.template GetTensor<T>(),
+                                            mm2ResL0C.GetTensor<T>(resultSegmentStride * NUM_2),
+                                            fixpipeParams); // 将matmul结果从L0C搬运到UB
+        outputBuf.SetCrossCore();
+        outputBuf1.WaitCrossCore();
+        Fixpipe<T, T, PFA_CFG_ROW_MAJOR_UB>(outputBuf1.template GetTensor<T>(),
+                                            mm2ResL0C.GetTensor<T>(resultSegmentStride * NUM_3),
+                                            fixpipeParams); // 将matmul结果从L0C搬运到UB
+        outputBuf1.SetCrossCore();
+    }
     mm2ResL0C.Set<HardEvent::FIX_M>(); // 释放
 }
 

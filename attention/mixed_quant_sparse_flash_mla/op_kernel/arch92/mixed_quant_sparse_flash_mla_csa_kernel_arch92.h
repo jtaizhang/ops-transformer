@@ -46,6 +46,9 @@ template <typename CubeBlockType, typename VecBlockType>
 class MixedQuantSparseFlashMlaCsa {
 public:
     ARGS_TRAITS;
+    using Schedule = CsaSchedule<TEMPLATE_INTF_ARGS>;
+    static constexpr bool kMode1Csa = Schedule::kMode1Csa;
+    using RunInfo = typename std::conditional<kMode1Csa, regbaseutil::CsaTileState, regbaseutil::RunInfo>::type;
     __aicore__ inline MixedQuantSparseFlashMlaCsa(){};
 
     __aicore__ inline void Init(__gm__ uint8_t* query, __gm__ uint8_t* oriKV, __gm__ uint8_t* cmpKV,
@@ -66,9 +69,6 @@ private:
     __aicore__ inline bool ApplyS2MetadataRange(RunParamStr& smlaRunParam, ConstInfo& constInfo, int64_t s2StartPoint,
                                                 int64_t s2EndPoint, bool isFirstS2RangeTask, bool isLastS2RangeTask);
     __aicore__ inline void ProcessMainLoop();
-    __aicore__ inline int64_t GetSeqLen(int32_t bIdx, bool hasActualSeq, bool hasCuSeqlens,
-                                        GlobalTensor<int32_t>& actualSeqGm, GlobalTensor<int32_t>& cuSeqlensGm,
-                                        int64_t defaultSize);
     __aicore__ inline void ParseTilingData(__gm__ uint8_t* cuSeqlensQ, __gm__ uint8_t* sequsedQ,
                                            __gm__ uint8_t* cuSeqlensOriKv, __gm__ uint8_t* sequsedOriKv,
                                            __gm__ uint8_t* cuSeqlensCmpKv, __gm__ uint8_t* sequsedCmpKv,
@@ -84,7 +84,7 @@ private:
                                             __gm__ uint8_t* workspace,
                                             const MixedQuantSparseFlashMlaTilingData* __restrict tiling, TPipe* tPipe);
     __aicore__ inline void InitLocalBuffer();
-    __aicore__ inline void InitMMResBuf(__gm__ uint8_t* workspace);
+    __aicore__ inline void InitMMResBuf(__gm__ uint8_t* workspace, __gm__ uint8_t* query);
     __aicore__ inline void ComputeConstexpr();
     __aicore__ inline void SetRunInfo(RunInfo& runInfo, RunParamStr& runParam, int64_t taskId, int64_t s2LoopCount,
                                       int64_t s2LoopLimit, int64_t multiCoreInnerIdx);
@@ -118,27 +118,93 @@ private:
     static constexpr uint32_t crossCoreMte2SyncFlagId = 10;
     /* 核间通道 */
 
-    BufferManager<BufferType::GM> v0ResGmBufferManager;
-    BufferManager<BufferType::UB> ubBufferManager;
     BuffersPolicySingleBuffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> bmm1Buffers;
     BuffersPolicySingleBuffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> bmm2Buffers;
     BuffersPolicySingleBuffer<BufferType::UB, SyncType::CROSS_CORE_SYNC_BOTH> bmm2Buffers1;
 
     // mm2左矩阵P
-    BufferManager<BufferType::L1> l1BufferManager;
     BuffersPolicyDB<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> l1PBuffers;
-    BuffersPolicy3buff<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD> l1RightBuffers;
+    // Flash uses L1, Split-G uses a GM relay. AIV can discard the inactive
+    // destination handles after allocating their original addresses and IDs.
+    template <BufferType kind, SyncType sync>
+    struct ReservedRing {
+        Buffer<kind, sync> unused;
+        __aicore__ inline void Init(BufferManager<kind>& manager, uint32_t bytes)
+        {
+            for (uint32_t i = 0; i < 3; ++i) {
+                unused = manager.template AllocBuffer<sync>(bytes);
+                unused.template Init<IdSource::INTERNAL>();
+            }
+        }
+        __aicore__ inline Buffer<kind, sync>& Get()
+        {
+            return unused;
+        }
+    };
+    template <BufferType kind, SyncType sync, bool skip>
+    using RightRing = typename std::conditional<kMode1Csa && g_coreType == AscendC::AIV && skip,
+                                                 ReservedRing<kind, sync>, BuffersPolicy3buff<kind, sync>>::type;
+    RightRing<BufferType::L1, SyncType::CROSS_CORE_SYNC_FORWARD, IS_SPLIT_G> l1RightBuffers;
     /* GM信息 */
-    GlobalTensor<uint32_t> metadataGm;
-    GlobalTensor<int32_t> cuSeqlensQGm;
-    GlobalTensor<int32_t> cuSeqlensOriKvGm;
-    GlobalTensor<int32_t> cuSeqlensCmpKvGm;
-    GlobalTensor<int32_t> actualSeqQlenGm;
-    GlobalTensor<int32_t> actualSeqOriKvlenGm;
-    GlobalTensor<int32_t> actualSeqCmpKvlenGm;
-    GlobalTensor<int32_t> cmpResidualKvGm;
-    GlobalTensor<int32_t> oriTopkLengthGm;
-    GlobalTensor<int32_t> cmpTopkLengthGm;
+    // The scalar partition reader only needs the metadata pointer.
+    struct TileMetadata {
+        __gm__ uint32_t* ptr = nullptr;
+        __aicore__ inline void SetGlobalBuffer(__gm__ uint32_t* base)
+        {
+            ptr = base;
+        }
+        __aicore__ inline uint32_t GetValue(uint64_t i) const
+        {
+            return ptr[i];
+        }
+    };
+    using MetaSource = typename std::conditional<kMode1Csa, TileMetadata, GlobalTensor<uint32_t>>::type;
+    MetaSource metadataGm;
+    // Optional length arrays are read only when setting up a query or batch.
+    // Use the same AscendC descriptor at each use, with no persistent shape
+    // metadata on the mode-1 CSA path. A null input remains unbound.
+    struct LengthPointer {
+        __gm__ int32_t* ptr = nullptr;
+        __aicore__ inline void SetGlobalBuffer(__gm__ int32_t* p)
+        {
+            ptr = p;
+        }
+        __aicore__ inline __gm__ int32_t* GetPhyAddr() const
+        {
+            return ptr;
+        }
+        __aicore__ inline int32_t GetValue(uint64_t i) const
+        {
+            return ptr[i];
+        }
+    };
+    using LengthSource = typename std::conditional<kMode1Csa, LengthPointer, GlobalTensor<int32_t>>::type;
+
+    __aicore__ inline int64_t GetSeqLen(int32_t bIdx, bool hasActualSeq, bool hasCuSeqlens,
+                                        LengthSource& actualSeqGm, LengthSource& cuSeqlensGm,
+                                        int64_t defaultSize);
+
+    __aicore__ inline decltype(auto) AsLengths(LengthSource& source)
+    {
+        if constexpr (kMode1Csa) {
+            GlobalTensor<int32_t> lengths;
+            if (source.ptr != nullptr) {
+                lengths.SetGlobalBuffer(source.ptr);
+            }
+            return lengths;
+        } else {
+            return (source);
+        }
+    }
+    LengthSource cuSeqlensQGm;
+    LengthSource cuSeqlensOriKvGm;
+    LengthSource cuSeqlensCmpKvGm;
+    LengthSource actualSeqQlenGm;
+    LengthSource actualSeqOriKvlenGm;
+    LengthSource actualSeqCmpKvlenGm;
+    LengthSource cmpResidualKvGm;
+    LengthSource oriTopkLengthGm;
+    LengthSource cmpTopkLengthGm;
     bool hasCuSeqlensQ = false;
     bool hasCuSeqlensOriKv = false;
     bool hasCuSeqlensCmpKv = false;
@@ -150,7 +216,29 @@ private:
     __gm__ int32_t* actualSeqQlenAddr = nullptr;
 
     /* workspace 空间 */
-    BuffersPolicy3buff<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD> v0ResGmBuffers;
+    RightRing<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD, !IS_SPLIT_G> v0ResGmBuffers;
+    // The three L1 buffers still carry QK/PV reuse. Only the GM relay needs
+    // one additional generation so the other AIC has retired its read too.
+    using RelayTile = Buffer<BufferType::GM, SyncType::CROSS_CORE_SYNC_BACKWARD>;
+    struct NoRelay {};
+    using ExtraTile = typename std::conditional<kMode1Csa && IS_SPLIT_G, RelayTile, NoRelay>::type;
+    ExtraTile extraRelay;
+    bool fourSlots = false;
+    uint32_t relayTurn = 0;
+
+    __aicore__ inline RelayTile& NextRelay()
+    {
+        if constexpr (kMode1Csa && IS_SPLIT_G) {
+            if (fourSlots && (relayTurn++ & 3U) == 3U) {
+                return extraRelay;
+            }
+        }
+        if ASCEND_IS_AIC {
+            return v0ResGmBuffers.GetCube();
+        } else {
+            return v0ResGmBuffers.Get();
+        }
+    }
 
     /* 核Index信息 */
     int32_t aicIdx;
@@ -163,6 +251,7 @@ private:
     uint32_t hasLoad;
     bool emptyTask = false;
 
+    bool hasFdWork = true;
     int64_t maxS2LoopCnt = 0;
 
     /* 初始化后不变的信息 */
@@ -209,6 +298,9 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
     }
     this->metadataGm.SetGlobalBuffer((__gm__ uint32_t*)metadata);
     // 从meta data解析分核信息
+    if constexpr (kMode1Csa) {
+        ICachePreLoad(7);
+    }
     bN2StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_BN2_START_INDEX));
     gS1StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_M_START_INDEX));
     s2StartIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_START_INDEX));
@@ -217,6 +309,10 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
     s2EndIdx = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_S2_END_INDEX));
     hasLoad = metadataGm.GetValue(GetAttrAbsIndex(aicIdx, FA_CORE_ENABLE_INDEX));
     emptyTask = bN2StartIdx == bN2EndIdx && gS1StartIdx == nextGs1Idx && s2StartIdx == s2EndIdx;
+    if constexpr (kMode1Csa) {
+        // FD records are enabled for [0, fdUsedVecNum). Every lane reads record zero.
+        hasFdWork = metadataGm.GetValue(GetFdRecordOffset(GetBlockNum(), 0) + FD_CORE_ENABLE_INDEX) != 0;
+    }
     if (nextGs1Idx != 0 || s2EndIdx != 0) {
         bN2EndIdx++;
     }
@@ -242,16 +338,26 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
                        TEMPLATE_MODE == MQSMLATemplateMode::ORI_CMP_SPARSE_TEMPLATE_MODE) &&
                       IS_VEC_S2PHYADDR && TOPK_VALUE_MODE == TopkValueMode::TOPK_INDEX_MODE &&
                       QUANT_MODE == SCALE_CONTIGUOUS_MODE::CONTIGUOUS) {
-            this->vecBlock.GetKVPhyAddr(
-                hasLoad, bN2StartIdx, bN2EndIdx, gS1StartIdx, nextGs1Idx + (s2EndIdx != 0 ? 1 : 0), hasActualSeqQlen,
-                hasCuSeqlensQ, hasActualSeqOriKvlen, hasCuSeqlensOriKv, actualSeqOriKvlenGm, cuSeqlensOriKvGm,
-                oriTopkLengthGm, hasActualSeqCmpKvlen, hasCuSeqlensCmpKv, actualSeqCmpKvlenGm, cuSeqlensCmpKvGm,
-                cmpTopkLengthGm, cmpResidualKvGm, actualSeqQlenGm, cuSeqlensQGm, workspace, constInfo);
+            if (!kMode1Csa || hasFdWork || !this->vecBlock.TryLocalAddresses(constInfo)) {
+                auto&& cuSeqlensQView = AsLengths(this->cuSeqlensQGm);
+                auto&& cuSeqlensOriKvView = AsLengths(this->cuSeqlensOriKvGm);
+                auto&& cuSeqlensCmpKvView = AsLengths(this->cuSeqlensCmpKvGm);
+                auto&& actualSeqQlenView = AsLengths(this->actualSeqQlenGm);
+                auto&& actualSeqOriKvlenView = AsLengths(this->actualSeqOriKvlenGm);
+                auto&& actualSeqCmpKvlenView = AsLengths(this->actualSeqCmpKvlenGm);
+                auto&& cmpResidualKvView = AsLengths(this->cmpResidualKvGm);
+                auto&& oriTopkLengthView = AsLengths(this->oriTopkLengthGm);
+                auto&& cmpTopkLengthView = AsLengths(this->cmpTopkLengthGm);
+                this->vecBlock.GetKVPhyAddr(
+                    hasLoad, bN2StartIdx, bN2EndIdx, gS1StartIdx, nextGs1Idx + (s2EndIdx != 0 ? 1 : 0), hasActualSeqQlen,
+                    hasCuSeqlensQ, hasActualSeqOriKvlen, hasCuSeqlensOriKv, actualSeqOriKvlenView, cuSeqlensOriKvView,
+                    oriTopkLengthView, hasActualSeqCmpKvlen, hasCuSeqlensCmpKv, actualSeqCmpKvlenView, cuSeqlensCmpKvView,
+                    cmpTopkLengthView, cmpResidualKvView, actualSeqQlenView, cuSeqlensQView, workspace, constInfo);
+            }
         }
     }
     /* cube侧不依赖sharedParams的scalar前置 */
-    InitMMResBuf(workspace);
-    cubeBlock.InitCubeBlock(pipe, l1BufferManager, query);
+    InitMMResBuf(workspace, query);
     this->ComputeConstexpr();
 
     this->InitLocalBuffer();
@@ -273,7 +379,8 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
             }
         }
         uint64_t v0RegionSize =
-            static_cast<uint64_t>(v0ResSize) * 3 * (IS_SPLIT_G ? (GetBlockNum() >> 1U) : GetBlockNum());
+            static_cast<uint64_t>(v0ResSize) * Schedule::kRelaySlots *
+            (IS_SPLIT_G ? (GetBlockNum() >> 1U) : GetBlockNum());
         uint64_t fdStagingOffset = v0RegionSize + phyAddrRegionSize;
         // Bind the staging regions after splitting the workspace.
         if constexpr (IS_BATCH_CONSISTENCY) {
@@ -291,8 +398,8 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
 
 template <typename CubeBlockType, typename VecBlockType>
 __aicore__ inline int64_t MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>::GetSeqLen(
-    int32_t bIdx, bool hasActualSeq, bool hasCuSeqlens, GlobalTensor<int32_t>& actualSeqGm,
-    GlobalTensor<int32_t>& cuSeqlensGm, int64_t defaultSize)
+    int32_t bIdx, bool hasActualSeq, bool hasCuSeqlens, LengthSource& actualSeqGm,
+    LengthSource& cuSeqlensGm, int64_t defaultSize)
 {
     if (hasActualSeq) {
         return actualSeqGm.GetValue(bIdx);
@@ -449,17 +556,22 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
 }
 
 template <typename CubeBlockType, typename VecBlockType>
-__aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>::InitMMResBuf(__gm__ uint8_t* workspace)
+__aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>::InitMMResBuf(__gm__ uint8_t* workspace, __gm__ uint8_t* query)
 {
     uint32_t mm1ResultSize = constInfo.s1BaseSize / CV_RATIO * constInfo.s2BaseSize * sizeof(T);
     uint32_t mm2ResultSize = constInfo.s1BaseSize / CV_RATIO * 128 * sizeof(T);
     uint32_t mm2LeftSize = constInfo.s1BaseSize * constInfo.s2BaseSize * sizeof(Q_T);
     uint32_t mm1RightSize = constInfo.s2BaseSize * 512 * sizeof(Q_T);
+    BufferManager<BufferType::L1> l1BufferManager;
     l1BufferManager.Init(pipe, 524288); // 512 * 1024
     // 保存p结果的L1内存必须放在第一个L1 policy上，保证和vec申请的地址相同
     l1PBuffers.Init(l1BufferManager, mm2LeftSize);      // 32Kb
     l1RightBuffers.Init(l1BufferManager, mm1RightSize); // 384kb
-    ubBufferManager.Init(pipe, mm1ResultSize + mm2ResultSize * 2);
+    constexpr bool packOutput = kMode1Csa && CV_RATIO == 1;
+    // 2 x 32 KiB PV tiles, 32 KiB QK, then the existing FP32 O accumulator.
+    uint32_t outSize = packOutput ? constInfo.s1BaseSize * 512U * sizeof(T) : 0U;
+    BufferManager<BufferType::UB> ubBufferManager;
+    ubBufferManager.Init(pipe, mm1ResultSize + mm2ResultSize * 2 + outSize);
     bmm2Buffers.Init(ubBufferManager, mm2ResultSize);
     bmm2Buffers1.Init(ubBufferManager, mm2ResultSize);
     if ASCEND_IS_AIV {
@@ -474,12 +586,30 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
     uint32_t v0ResSize = constInfo.s2BaseSize * 512U * sizeof(Q_T);
     int64_t totalOffset = 0;
     if constexpr (IS_SPLIT_G) {
-        totalOffset = v0ResSize * 3 * (aicIdx >> 1U);
+        if constexpr (kMode1Csa) {
+            // The fourth tile may only occupy the otherwise unused address
+            // table and FD staging space. Both AIV and AIC use this test.
+            fourSlots = !hasFdWork && GetBlockNum() == Schedule::kProBlocks &&
+                        Schedule::LocalIndexShape(constInfo);
+        }
+        totalOffset = v0ResSize * Schedule::kRelaySlots * (aicIdx >> 1U);
     } else {
-        totalOffset = v0ResSize * 3 * aicIdx;
+        totalOffset = v0ResSize * Schedule::kRelaySlots * aicIdx;
     }
+    BufferManager<BufferType::GM> v0ResGmBufferManager;
     v0ResGmBufferManager.Init(workspace + totalOffset);
     v0ResGmBuffers.Init(v0ResGmBufferManager, v0ResSize);
+    if constexpr (kMode1Csa && IS_SPLIT_G) {
+        if (fourSlots) {
+            // The three standard KV slots per pair precede the extra ring.
+            constexpr uint32_t firstExtra = Schedule::kRelaySlots * (Schedule::kProBlocks >> 1U);
+            BufferManager<BufferType::GM> extraManager;
+            extraManager.Init(workspace + v0ResSize * (firstExtra + (aicIdx >> 1U)));
+            extraRelay = extraManager.template AllocBuffer<SyncType::CROSS_CORE_SYNC_BACKWARD>(v0ResSize);
+            extraRelay.template Init<IdSource::INTERNAL>();
+        }
+    }
+    cubeBlock.InitCubeBlock(pipe, l1BufferManager, query);
 }
 
 template <typename CubeBlockType, typename VecBlockType>
@@ -532,10 +662,19 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
     }
     ICachePreLoad(7);
     ProcessMainLoop();
+    if (kMode1Csa && !hasFdWork) {
+        return;
+    }
     SyncAll();
     if ASCEND_IS_AIV {
         AttentionCommon::FdRunInfo fdRunInfo;
-        AttentionCommon::ParseFdRunInfo(fdRunInfo, constInfo, metadataGm);
+        if constexpr (kMode1Csa) {
+            GlobalTensor<uint32_t> fdMeta;
+            fdMeta.SetGlobalBuffer(metadataGm.ptr);
+            AttentionCommon::ParseFdRunInfo(fdRunInfo, constInfo, fdMeta);
+        } else {
+            AttentionCommon::ParseFdRunInfo(fdRunInfo, constInfo, metadataGm);
+        }
         if (fdRunInfo.coreEnable) {
             vecBlock.ProcessFlashDecode(fdRunInfo, constInfo);
             vecBlock.FreeFDEvent();
@@ -782,7 +921,7 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
     RunInfo& runInfo3 = runInfo[(loop + 1) % 4];
     if (runInfo0.isValid) {
         if ASCEND_IS_AIV {
-            this->vecBlock.ProcessVec0(this->l1RightBuffers.Get(), v0ResGmBuffers.Get(), runInfo0, this->constInfo);
+            this->vecBlock.ProcessVec0(this->l1RightBuffers.Get(), NextRelay(), runInfo0, this->constInfo);
         }
     }
     if (loop >= 1) {
@@ -792,6 +931,15 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
                                             runInfo1, this->constInfo);
             }
         }
+    }
+    if ASCEND_IS_AIC {
+        if (kMode1Csa && runInfo0.isValid) {
+            this->cubeBlock.PrefetchRight(this->l1RightBuffers.GetCube(), NextRelay(),
+                                          runInfo0, this->constInfo);
+        }
+    }
+    if ASCEND_IS_AIV {
+        this->vecBlock.FinishPv(this->bmm2Buffers.Get(), this->bmm2Buffers1.Get());
     }
     if (loop >= 2) {
         if (runInfo2.isValid) {
@@ -848,6 +996,9 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
         if ASCEND_IS_AIV {
             this->vecBlock.ProcessVec0(this->l1RightBuffers.Get(), v0ResGmBuffers.Get(), runInfo0, this->constInfo);
         }
+    }
+    if ASCEND_IS_AIV {
+        this->vecBlock.FinishPv(this->bmm2Buffers.Get(), this->bmm2Buffers1.Get());
     }
     if (loop >= 1) {
         if (runInfo1.isValid) {
@@ -951,34 +1102,83 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
         gs1LoopEndIdx = (actualS1Size + qSNumInOneBlock - 1) / qSNumInOneBlock;
     }
     gs1LoopEndIdx = (nextGs1Idx == 0 && s2EndIdx == 0) ? gs1LoopEndIdx : nextGs1Idx + (s2EndIdx != 0 ? 1 : 0);
-    while (shouldDispatchTask || shouldExecuteTask) {
-        shouldDispatchTask = ShouldDispatchTask(bN2Cur, gS1Cur, bN2EndIdx, nextGs1Idx, gs1LoopEndIdx);
-        if (shouldDispatchTask) {
-            TaskDealMode mode =
-                GetTaskDealMode(bN2Cur, gS1Cur, runParam, prevBN2Cur, prevGS1Cur, s2LoopEndIdx, gS1LoopEndForBN, s2Cur,
-                                bN2EndIdx, nextGs1Idx, bN2StartIdx, gS1StartIdx, s2StartIdx, firstGs1, gs1LoopEndIdx);
-            if (mode == TaskDealMode::CREATE_TASK) {
-                if constexpr (IS_SPLIT_G) {
-                    CreateTaskN128(createdTaskCount, s2Cur, runInfo, runParam, multiCoreInnerIdx, s2LoopEndIdx);
-                } else {
-                    CreateTaskN64(createdTaskCount, s2Cur, runInfoN64, runParam, multiCoreInnerIdx, s2LoopEndIdx);
+    if constexpr (kMode1Csa) {
+        // S2 has already been clipped by GetTaskDealMode. The window and sparse
+        // part each have their own last, potentially short, tile. Their ordinals
+        // are consecutive. Compute the next Q only at the transition.
+        constexpr uint32_t stages = IS_SPLIT_G ? 4U : 3U;
+        RunInfo* ring = IS_SPLIT_G ? runInfo : runInfoN64;
+        int64_t ordinal = 0;
+        uint32_t remaining = 0;
+        while (shouldDispatchTask || remaining != 0U) {
+            bool create = ordinal != 0;
+            if (!create && shouldDispatchTask) {
+                shouldDispatchTask =
+                    ShouldDispatchTask(bN2Cur, gS1Cur, bN2EndIdx, nextGs1Idx, gs1LoopEndIdx);
+                if (shouldDispatchTask) {
+                    const TaskDealMode mode = GetTaskDealMode(
+                        bN2Cur, gS1Cur, runParam, prevBN2Cur, prevGS1Cur, s2LoopEndIdx, gS1LoopEndForBN, s2Cur,
+                        bN2EndIdx, nextGs1Idx, bN2StartIdx, gS1StartIdx, s2StartIdx, firstGs1, gs1LoopEndIdx);
+                    create = mode == TaskDealMode::CREATE_TASK;
                 }
-                UpdateAxisInfo(mode, bN2Cur, gS1Cur, s2Cur, multiCoreInnerIdx, gS1StartIdx, gS1LoopEndForBN, runParam);
+            }
+            if (create) {
+                RunInfo& next = ring[executedTaskCount % stages];
+                SetRunInfo(next, runParam, createdTaskCount++, ordinal, s2LoopEndIdx, multiCoreInnerIdx);
+                next.isValid = true;
+                if (++ordinal > s2LoopEndIdx) {
+                    ordinal = 0;
+                    s2Cur = runParam.s2RangeEnd;
+                    UpdateAxisInfo(TaskDealMode::CREATE_TASK, bN2Cur, gS1Cur, s2Cur, multiCoreInnerIdx,
+                                   gS1StartIdx, gS1LoopEndForBN, runParam);
+                }
+                remaining = stages;
+            }
+            // A skipped Q still advances any older tile. No bubbles are
+            // inserted or deleted relative to the original valid-bit test.
+            if (remaining != 0U) {
+                if constexpr (IS_SPLIT_G) {
+                    ExecuteTaskN128(executedTaskCount, runInfo);
+                } else {
+                    ExecuteTaskN64(executedTaskCount, runInfoN64);
+                }
+                ++executedTaskCount;
+                --remaining;
             }
         }
-        if constexpr (IS_SPLIT_G) {
-            shouldExecuteTask = ShouldExecuteTaskN128(runInfo);
-        } else {
-            shouldExecuteTask = ShouldExecuteTaskN64(runInfoN64);
-        }
-        if (shouldExecuteTask) {
+    } else {
+        while (shouldDispatchTask || shouldExecuteTask) {
+            shouldDispatchTask = ShouldDispatchTask(bN2Cur, gS1Cur, bN2EndIdx, nextGs1Idx, gs1LoopEndIdx);
+            if (shouldDispatchTask) {
+                TaskDealMode mode =
+                    GetTaskDealMode(bN2Cur, gS1Cur, runParam, prevBN2Cur, prevGS1Cur, s2LoopEndIdx, gS1LoopEndForBN, s2Cur,
+                                    bN2EndIdx, nextGs1Idx, bN2StartIdx, gS1StartIdx, s2StartIdx, firstGs1, gs1LoopEndIdx);
+                if (mode == TaskDealMode::CREATE_TASK) {
+                    if constexpr (IS_SPLIT_G) {
+                        CreateTaskN128(createdTaskCount, s2Cur, runInfo, runParam, multiCoreInnerIdx, s2LoopEndIdx);
+                    } else {
+                        CreateTaskN64(createdTaskCount, s2Cur, runInfoN64, runParam, multiCoreInnerIdx, s2LoopEndIdx);
+                    }
+                    UpdateAxisInfo(mode, bN2Cur, gS1Cur, s2Cur, multiCoreInnerIdx, gS1StartIdx, gS1LoopEndForBN, runParam);
+                }
+            }
             if constexpr (IS_SPLIT_G) {
-                ExecuteTaskN128(executedTaskCount, runInfo);
+                shouldExecuteTask = ShouldExecuteTaskN128(runInfo);
             } else {
-                ExecuteTaskN64(executedTaskCount, runInfoN64);
+                shouldExecuteTask = ShouldExecuteTaskN64(runInfoN64);
             }
-            ++executedTaskCount;
+            if (shouldExecuteTask) {
+                if constexpr (IS_SPLIT_G) {
+                    ExecuteTaskN128(executedTaskCount, runInfo);
+                } else {
+                    ExecuteTaskN64(executedTaskCount, runInfoN64);
+                }
+                ++executedTaskCount;
+            }
         }
+    }
+    if ASCEND_IS_AIV {
+        this->vecBlock.FinishPv(this->bmm2Buffers.Get(), this->bmm2Buffers1.Get());
     }
     if ASCEND_IS_AIC {
         if constexpr (IS_SPLIT_G) {
@@ -1001,58 +1201,102 @@ __aicore__ inline void MixedQuantSparseFlashMlaCsa<CubeBlockType, VecBlockType>:
     RunInfo& runInfo, RunParamStr& runParam, int64_t taskId, int64_t s2LoopCount, int64_t s2LoopLimit,
     int64_t multiCoreInnerIdx)
 {
-    if (s2LoopCount < runParam.oriKvLoopEndIdx) {
-        runInfo.s2StartIdx = runParam.s2LineStartIdx;
-        runInfo.s2EndIdx = runParam.s2LineOriEndIdx;
-    } else {
-        runInfo.s2StartIdx = runParam.s2CmpLineStartIdx;
-        runInfo.s2EndIdx = runParam.s2CmpLineEndIdx;
-    }
-    runInfo.s2LoopCount = s2LoopCount;
-    if (runInfo.multiCoreInnerIdx != multiCoreInnerIdx) {
-        runInfo.s1oIdx = runParam.s1oIdx;
+    if constexpr (kMode1Csa) {
+        const bool cmp = s2LoopCount >= runParam.oriKvLoopEndIdx;
+        const int64_t end = cmp ? runParam.s2CmpLineEndIdx : runParam.s2LineOriEndIdx;
+        const int64_t tile = cmp ? s2LoopCount - runParam.oriKvLoopEndIdx : s2LoopCount;
+        const uint64_t start = cmp ? runParam.s2CmpLineStartIdx : runParam.s2LineStartIdx;
+        runInfo.s2LoopCount = s2LoopCount;
+        runInfo.s2LoopLimit = s2LoopLimit;
+        runInfo.taskIdMod3 = taskId % 3;
         runInfo.boIdx = runParam.boIdx;
+        runInfo.s1oIdx = runParam.s1oIdx;
         runInfo.n2oIdx = runParam.n2oIdx;
         runInfo.goIdx = runParam.goIdx;
-        runInfo.multiCoreInnerIdx = multiCoreInnerIdx;
-        runInfo.multiCoreIdxMod2 = multiCoreInnerIdx & 1;
-        runInfo.multiCoreIdxMod3 = multiCoreInnerIdx % 3;
-    }
-
-    runInfo.taskId = taskId;
-    runInfo.taskIdMod2 = taskId & 1;
-    runInfo.taskIdMod3 = taskId % 3;
-    runInfo.s2LoopLimit = s2LoopLimit;
-
-    runInfo.actualS1Size = runParam.actualS1Size;
-    runInfo.actualS2OriSize = runParam.actualS2OriSize;
-    runInfo.attentionOutOffset = runParam.attentionOutOffset;
-    runInfo.sOuterOffset = runParam.sOuterOffset;
-    runInfo.firstFdDataWorkspaceIdx = runParam.firstFdDataWorkspaceIdx;
-    runInfo.isCrossCoreSplit = runParam.isCrossCoreSplit;
-    runInfo.s2SplitIdx = runParam.s2SplitIdx;
-    runInfo.isFirstS2SplitCore = runParam.isFirstS2SplitCore;
-    if constexpr (IS_BATCH_CONSISTENCY) {
-        int64_t safeBaseBlockNum =
-            runParam.baseBlockNumPerReductionBlock > 0 ? runParam.baseBlockNumPerReductionBlock : 1LL;
-        int64_t reductionLoopCount = s2LoopCount;
-        // 进入 CMP 时补齐规约计数，不增加实际计算。
-        if (s2LoopCount >= runParam.oriKvLoopEndIdx) {
-            reductionLoopCount += (safeBaseBlockNum - runParam.oriKvLoopEndIdx % safeBaseBlockNum) % safeBaseBlockNum;
+        runInfo.qSNumInOneBlock = runParam.qSNumInOneBlock;
+        runInfo.isCrossCoreSplit = runParam.isCrossCoreSplit;
+        runInfo.mRealSize = runParam.mRealSize;
+        runInfo.vec2MBaseSize = runParam.halfMRealSize;
+        const int64_t offset = tile * constInfo.s2BaseSize;
+        runInfo.s2RealSize = constInfo.s2BaseSize;
+        const bool tail = start + offset + runInfo.s2RealSize > end;
+        if (tail) {
+            runInfo.s2RealSize = end - offset - start;
         }
-        int64_t baseBlockIdInReduceBlock = reductionLoopCount % safeBaseBlockNum;
-        runInfo.reduceBlockId = reductionLoopCount / safeBaseBlockNum;
-        runInfo.isFirstBase = baseBlockIdInReduceBlock == 0;
-        runInfo.isLastBase = baseBlockIdInReduceBlock == safeBaseBlockNum - 1LL || s2LoopCount == s2LoopLimit ||
-                             s2LoopCount + 1 == runParam.oriKvLoopEndIdx;
-        if (runParam.isCrossCoreSplit && runInfo.isFirstBase &&
-            (!runParam.isFirstS2SplitCore || runInfo.reduceBlockId == 0)) {
-            runParam.s2SplitIdx = s2SplitIdxCounter++;
+        if ASCEND_IS_AIV {
+            runInfo.s2StartIdx = start;
+            runInfo.isCmp = cmp;
+            runInfo.taskIdMod2 = taskId & 1;
+            runInfo.oriKvLoopEndIdx = runParam.oriKvLoopEndIdx;
+            runInfo.multiCoreIdxMod2 = multiCoreInnerIdx & 1;
+            runInfo.attentionOutOffset = runParam.attentionOutOffset;
+            runInfo.firstFdDataWorkspaceIdx = runParam.firstFdDataWorkspaceIdx;
+            runInfo.s2SplitIdx = runParam.s2SplitIdx;
+            runInfo.isFirstS2SplitCore = runParam.isFirstS2SplitCore;
+            runInfo.halfMRealSize = runParam.halfMRealSize;
+            runInfo.s2AlignedSize = tail ? Align(runInfo.s2RealSize) : runInfo.s2RealSize;
         }
+    } else {
+        if (s2LoopCount < runParam.oriKvLoopEndIdx) {
+            runInfo.s2StartIdx = runParam.s2LineStartIdx;
+            runInfo.s2EndIdx = runParam.s2LineOriEndIdx;
+        } else {
+            runInfo.s2StartIdx = runParam.s2CmpLineStartIdx;
+            runInfo.s2EndIdx = runParam.s2CmpLineEndIdx;
+        }
+        runInfo.s2LoopCount = s2LoopCount;
+        if (runInfo.multiCoreInnerIdx != multiCoreInnerIdx) {
+            runInfo.s1oIdx = runParam.s1oIdx;
+            runInfo.boIdx = runParam.boIdx;
+            runInfo.n2oIdx = runParam.n2oIdx;
+            runInfo.goIdx = runParam.goIdx;
+            runInfo.multiCoreInnerIdx = multiCoreInnerIdx;
+            runInfo.multiCoreIdxMod2 = multiCoreInnerIdx & 1;
+            runInfo.multiCoreIdxMod3 = multiCoreInnerIdx % 3;
+        }
+
+        runInfo.taskId = taskId;
+        runInfo.taskIdMod2 = taskId & 1;
+        runInfo.taskIdMod3 = taskId % 3;
+        runInfo.s2LoopLimit = s2LoopLimit;
+
+        runInfo.actualS1Size = runParam.actualS1Size;
+        runInfo.actualS2OriSize = runParam.actualS2OriSize;
+        runInfo.attentionOutOffset = runParam.attentionOutOffset;
+        runInfo.sOuterOffset = runParam.sOuterOffset;
+        runInfo.firstFdDataWorkspaceIdx = runParam.firstFdDataWorkspaceIdx;
+        runInfo.isCrossCoreSplit = runParam.isCrossCoreSplit;
         runInfo.s2SplitIdx = runParam.s2SplitIdx;
+        runInfo.isFirstS2SplitCore = runParam.isFirstS2SplitCore;
+        if constexpr (IS_BATCH_CONSISTENCY) {
+            int64_t safeBaseBlockNum =
+                runParam.baseBlockNumPerReductionBlock > 0 ? runParam.baseBlockNumPerReductionBlock : 1LL;
+            int64_t reductionLoopCount = s2LoopCount;
+            // 进入 CMP 时补齐规约计数，不增加实际计算。
+            if (s2LoopCount >= runParam.oriKvLoopEndIdx) {
+                reductionLoopCount += (safeBaseBlockNum - runParam.oriKvLoopEndIdx % safeBaseBlockNum) % safeBaseBlockNum;
+            }
+            int64_t baseBlockIdInReduceBlock = reductionLoopCount % safeBaseBlockNum;
+            runInfo.reduceBlockId = reductionLoopCount / safeBaseBlockNum;
+            runInfo.isFirstBase = baseBlockIdInReduceBlock == 0;
+            runInfo.isLastBase = baseBlockIdInReduceBlock == safeBaseBlockNum - 1LL || s2LoopCount == s2LoopLimit ||
+                                 s2LoopCount + 1 == runParam.oriKvLoopEndIdx;
+            if (runParam.isCrossCoreSplit && runInfo.isFirstBase &&
+                (!runParam.isFirstS2SplitCore || runInfo.reduceBlockId == 0)) {
+                runParam.s2SplitIdx = s2SplitIdxCounter++;
+            }
+            runInfo.s2SplitIdx = runParam.s2SplitIdx;
+        }
+        this->ComputeBmm1Tail(runInfo, runParam);
+        InitUniqueRunInfo(runParam, runInfo);
     }
-    this->ComputeBmm1Tail(runInfo, runParam);
-    InitUniqueRunInfo(runParam, runInfo);
+    if ASCEND_IS_AIV {
+        if constexpr (kMode1Csa) {
+            if (s2LoopCount == 0 && runParam.s2CmpLineEndIdx > runParam.s2CmpLineStartIdx) {
+                vecBlock.StartLocalAddresses(runInfo, constInfo, runParam.s2CmpLineEndIdx, runParam.s2CmpLineStartIdx);
+            }
+        }
+    }
 }
 
 template <typename CubeBlockType, typename VecBlockType>

@@ -147,6 +147,40 @@ struct RunInfo {
     bool isLastBase = true;
 };
 
+// This is a private S2 ring entry, never part of the API or the tiling ABI.
+// In high-performance mode without batch consistency neither the reduction
+// counters nor the GM LSE offsets are updated. Keep FD coordinates live.
+struct CsaTileState {
+    uint64_t s2StartIdx;
+    int64_t s2LoopCount;
+    int64_t s2LoopLimit;
+    int64_t oriKvLoopEndIdx;
+    int64_t boIdx;
+    int64_t s1oIdx;
+    int64_t n2oIdx;
+    int64_t goIdx;
+    int64_t qSNumInOneBlock;
+    int64_t attentionOutOffset;
+    int64_t firstFdDataWorkspaceIdx;
+    int64_t s2SplitIdx;
+    int64_t s2AlignedSize;
+    int32_t s2RealSize;
+    int32_t mRealSize;
+    int32_t halfMRealSize;
+    int32_t vec2MBaseSize;
+    int32_t vec2MRealSize;
+    uint8_t taskIdMod2;
+    uint8_t taskIdMod3;
+    uint8_t multiCoreIdxMod2;
+    bool isCmp;
+    bool isCrossCoreSplit;
+    bool isFirstS2SplitCore;
+    bool isValid = false;
+    static constexpr int64_t reduceBlockId = 0;
+    static constexpr bool isFirstBase = true;
+    static constexpr bool isLastBase = true;
+};
+
 struct ConstInfo {
     bool isActualLenDimsKVNull;
     uint32_t sparseBlockCount;

@@ -30,12 +30,19 @@ using namespace regbaseutil;
 using namespace AscendC;
 using namespace AscendC::Impl::Detail;
 
-TEMPLATE_INTF
+// Deduced length view. Only GetValue and GetPhyAddr are needed here.
+#define MQSMLA_LENGTH_INTF \
+    template <typename Q_T, typename KV_T, typename T, typename OUTPUT_T, bool isFd, bool isPa, \
+              MQSMLA_LAYOUT LAYOUT_T, MQSMLA_LAYOUT KV_LAYOUT_T, MQSMLATemplateMode TEMPLATE_MODE, bool IS_SPLIT_G, \
+              bool IS_VEC_S2PHYADDR, bool IS_BATCH_CONSISTENCY, TopkValueMode TOPK_VALUE_MODE, \
+              SCALE_CONTIGUOUS_MODE QUANT_MODE, bool HIGH_PERF, typename LengthTensor>
+
+MQSMLA_LENGTH_INTF
 __aicore__ inline void GetSingleCoreParam(
-    RunParamStr& runParam, const ConstInfo& constInfo, GlobalTensor<int32_t>& cuSeqlensQGm,
-    GlobalTensor<int32_t>& cuSeqlensOriKvGm, GlobalTensor<int32_t>& cuSeqlensCmpKvGm,
-    GlobalTensor<int32_t>& actualSeqQlenGm, GlobalTensor<int32_t>& actualSeqOriKvlenGm,
-    GlobalTensor<int32_t>& actualSeqCmpKvlenGm, GlobalTensor<int32_t>& cmpResidualKvGm, bool hasCuSeqlensOriKv,
+    RunParamStr& runParam, const ConstInfo& constInfo, LengthTensor& cuSeqlensQGm,
+    LengthTensor& cuSeqlensOriKvGm, LengthTensor& cuSeqlensCmpKvGm,
+    LengthTensor& actualSeqQlenGm, LengthTensor& actualSeqOriKvlenGm,
+    LengthTensor& actualSeqCmpKvlenGm, LengthTensor& cmpResidualKvGm, bool hasCuSeqlensOriKv,
     bool hasCuSeqlensCmpKv, bool hasActualSeqQlen, bool hasActualSeqOriKvlen, bool hasActualSeqCmpKvlen)
 {
     int32_t actualS1Size = 0;
@@ -103,12 +110,12 @@ __aicore__ inline void GetSingleCoreParam(
     runParam.preTokensPerBatch = Min(runParam.preTokensPerBatch, static_cast<int64_t>(runParam.actualS1Size));
 }
 
-TEMPLATE_INTF
+MQSMLA_LENGTH_INTF
 __aicore__ inline void ComputeParamBatch(
-    RunParamStr& runParam, const ConstInfo& constInfo, GlobalTensor<int32_t>& cuSeqlensQGm,
-    GlobalTensor<int32_t>& cuSeqlensOriKvGm, GlobalTensor<int32_t>& cuSeqlensCmpKvGm,
-    GlobalTensor<int32_t>& actualSeqQlenGm, GlobalTensor<int32_t>& actualSeqOriKvlenGm,
-    GlobalTensor<int32_t>& actualSeqCmpKvlenGm, GlobalTensor<int32_t>& cmpResidualKvGm, bool hasCuSeqlensOriKv,
+    RunParamStr& runParam, const ConstInfo& constInfo, LengthTensor& cuSeqlensQGm,
+    LengthTensor& cuSeqlensOriKvGm, LengthTensor& cuSeqlensCmpKvGm,
+    LengthTensor& actualSeqQlenGm, LengthTensor& actualSeqOriKvlenGm,
+    LengthTensor& actualSeqCmpKvlenGm, LengthTensor& cmpResidualKvGm, bool hasCuSeqlensOriKv,
     bool hasCuSeqlensCmpKv, bool hasActualSeqQlen, bool hasActualSeqOriKvlen, bool hasActualSeqCmpKvlen)
 {
     GetSingleCoreParam<TEMPLATE_INTF_ARGS>(runParam, constInfo, cuSeqlensQGm, cuSeqlensOriKvGm, cuSeqlensCmpKvGm,
@@ -298,10 +305,10 @@ __aicore__ inline int64_t ClipSInnerTokenCube(int64_t sInnerToken, int64_t minVa
     return sInnerToken;
 }
 
-TEMPLATE_INTF
+MQSMLA_LENGTH_INTF
 __aicore__ inline bool ComputeS2LoopInfo(RunParamStr& runParam, const ConstInfo& constInfo,
-                                         GlobalTensor<int32_t>& cuSeqlensQGm, GlobalTensor<int32_t>& oriTopkLengthGm,
-                                         GlobalTensor<int32_t>& cmpTopkLengthGm)
+                                         LengthTensor& cuSeqlensQGm, LengthTensor& oriTopkLengthGm,
+                                         LengthTensor& cmpTopkLengthGm)
 {
     if (runParam.actualS2OriSize == 0 && runParam.actualS2CmpSize == 0) {
         runParam.oriKvLoopEndIdx = 0;
@@ -362,6 +369,8 @@ __aicore__ inline bool ComputeS2LoopInfo(RunParamStr& runParam, const ConstInfo&
     runParam.s2LoopEndIdx = runParam.oriKvLoopEndIdx + runParam.cmpKvLoopEndIdx;
     return (runParam.s2LoopEndIdx == 0);
 }
+#undef MQSMLA_LENGTH_INTF
+
 
 TEMPLATE_INTF
 __aicore__ inline void InitTaskParamByRun(const RunParamStr& runParam, RunInfo& runInfo)

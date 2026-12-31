@@ -92,6 +92,40 @@ __aicore__ constexpr uint64_t Align64Func(uint64_t data)
     Q_T, KV_T, T, OUTPUT_T, isFd, isPa, LAYOUT_T, KV_LAYOUT_T, TEMPLATE_MODE, IS_SPLIT_G, IS_VEC_S2PHYADDR, \
         IS_BATCH_CONSISTENCY, TOPK_VALUE_MODE, QUANT_MODE, HIGH_PERF
 
+namespace BaseApi {
+// Cube, Vector and the scheduler must agree on the ring type and workspace use.
+// Packed TND uses the same tile order but keeps prefix-based GM addressing.
+TEMPLATE_INTF
+struct CsaSchedule {
+    static constexpr bool kMode1Csa =
+        HIGH_PERF && isPa && !IS_BATCH_CONSISTENCY && IS_VEC_S2PHYADDR &&
+        TEMPLATE_MODE == MQSMLATemplateMode::CSA_TEMPLATE_MODE &&
+        (LAYOUT_T == MQSMLA_LAYOUT::BSND || LAYOUT_T == MQSMLA_LAYOUT::TND) &&
+        KV_LAYOUT_T == MQSMLA_LAYOUT::PA_BBND &&
+        QUANT_MODE == SCALE_CONTIGUOUS_MODE::CONTIGUOUS &&
+        TOPK_VALUE_MODE == TopkValueMode::TOPK_INDEX_MODE;
+
+    static constexpr uint32_t kQueryTokens = IS_SPLIT_G ? 1024U : 512U;
+    static constexpr uint32_t kRelaySlots = 3U;
+    static constexpr uint32_t kProBlocks = 64U;
+
+    // Shape contract for the local sparse index buffer. With FD work the
+    // scheduler keeps the global address table and the normal three slots.
+    template <typename Info>
+    __aicore__ static inline bool LocalIndexShape(const Info& c)
+    {
+        // In TND s1Size counts all packed rows. Do not infer a batch
+        // stride from the total; each query uses its actual prefix.
+        constexpr uint32_t querySize = LAYOUT_T == MQSMLA_LAYOUT::TND ? 96U * 4U : 4U;
+        return c.n2Size == 1 && c.gSize == (IS_SPLIT_G ? 128U : 64U) &&
+               c.dSize == 512 && c.bSize == 96 && c.s1Size == querySize &&
+               c.cmpSparseBlockCount == kQueryTokens &&
+               c.cmpBlockSize == 128 && c.cmpMaxBlockNumPerBatch == 256 &&
+               c.sparseBlockSize == 1 && c.dSizeVInput == 608;
+    }
+};
+} // namespace BaseApi
+
 #define CUBE_BLOCK_TRAITS_TYPE_FIELDS(X) \
     X(Q_T) \
     X(KV_T) \
