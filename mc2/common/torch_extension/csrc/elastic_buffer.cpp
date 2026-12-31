@@ -47,6 +47,7 @@
 #include "hccl_common.h"
 #include "moe_shared_jetty_adapter.h"
 #include "moe/moe_engram_window.h"
+#include "moe/moe_ep_metadata_layout.h"
 
 // ACLNN common utilities
 #include "aclnn_common.h"
@@ -75,8 +76,6 @@ constexpr uint32_t MOE_CHANNEL_HANDLE_NUM = 64U;
 constexpr uint32_t MOE_CHANNEL_NOTIFY_NUM = 3U;
 constexpr uint32_t MEM_HANDLE_NUM = 1U;
 constexpr int64_t SEND_COUNTS_ALIGN_FACTOR = 8;
-constexpr int64_t MOE_EP_METADATA_FIELDS = 4;
-constexpr int64_t MOE_EP_METADATA_ALIGN_BYTES = 512;
 constexpr int64_t MOE_EP_MAX_EXPERT_NUM = 2048;
 constexpr uint64_t MOE_EP_WIN_ADDR_ALIGN = 512;
 constexpr uint64_t MOE_EP_UB_ALIGN = 32;
@@ -185,22 +184,15 @@ static inline void CheckMoeEpMetadataTensor(const at::Tensor& metadata, const ch
     TORCH_CHECK(capacity >= 0 && capacity <= INT32_MAX, "metadata capacity must be in [0, INT32_MAX]");
     TORCH_CHECK(epWorldSize >= 2 && epWorldSize <= 1024, "ep_world_size must be in [2, 1024]");
     TORCH_CHECK(routeSlots >= 0 && routeSlots <= INT32_MAX, "metadata route_slots must be in [0, INT32_MAX]");
-    // Packed ABI: four-column rows, rank offsets, local reverse index, slot ends, recv-X IDs and top-k IDs.
-    const int64_t elementBytes = sizeof(int32_t);
-    const int64_t rankOffsetsOffset =
-        AlignTo(capacity * MOE_EP_METADATA_FIELDS * elementBytes, MOE_EP_METADATA_ALIGN_BYTES);
-    const int64_t localIndexOffset =
-        rankOffsetsOffset + AlignTo((epWorldSize + 1) * elementBytes, MOE_EP_METADATA_ALIGN_BYTES);
-    const int64_t elements = (localIndexOffset + AlignTo(routeSlots * elementBytes, MOE_EP_METADATA_ALIGN_BYTES) +
-                              3 * AlignTo(capacity * elementBytes, MOE_EP_METADATA_ALIGN_BYTES)) /
-                             elementBytes;
+    const auto layout = Mc2Tiling::MakeMoeEpMetadataLayout(capacity, epWorldSize, routeSlots);
     TORCH_CHECK(metadata.scalar_type() == at::kInt && metadata.dim() == DIM_ONE, name,
                 " must be a 1D int32 packed tensor");
-    TORCH_CHECK(metadata.numel() == static_cast<int64_t>(elements), name, " packed length must be ", elements);
+    TORCH_CHECK(layout.IsValidLength(metadata.numel()), name, " packed length must be ",
+                layout.packedBytes / sizeof(int32_t));
     TORCH_CHECK(metadata.is_contiguous() && metadata.storage_offset() == 0, name,
                 " must describe the full contiguous packed allocation, not a metadata-only view");
     TORCH_CHECK(metadata.device() == device, name, " must be on device ", device);
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(metadata.data_ptr()) % MOE_EP_METADATA_ALIGN_BYTES == 0, name,
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(metadata.data_ptr()) % Mc2Tiling::MOE_EP_PACKED_METADATA_ALIGN == 0, name,
                 " base address must be 512-byte aligned");
 }
 
@@ -272,7 +264,13 @@ static int64_t CalcMoeCommBufferBytes(const MoeEpWindowParams& params, int64_t r
     const uint64_t dispatchPerSlotBytes = AlignTo(hiddenAlign + dispatchStashPerSlotBytes, MOE_EP_WIN_ADDR_ALIGN);
     const uint64_t combinePerSlotBytes = AlignTo(hiddenAlign + MOE_EP_UB_ALIGN, MOE_EP_WIN_ADDR_ALIGN);
     const uint64_t scaleupReceiveBufferBytes = worldSize * numTokens * dispatchPerSlotBytes;
-    const uint64_t combineReceiveBufferBytes = numTokens * topK * combinePerSlotBytes;
+    uint64_t combineReceiveBufferBytes = numTokens * topK * combinePerSlotBytes;
+    if (!closOnly) {
+        // Dispatch reserves one receive region for both ordinary and locally reduced Combine.
+        const uint64_t partialSlotBytes = AlignTo(hiddenAlign + metadataBytes, MOE_EP_WIN_ADDR_ALIGN);
+        const uint64_t partialBytes = numTokens * std::min(worldSize, topK) * partialSlotBytes;
+        combineReceiveBufferBytes = std::max(combineReceiveBufferBytes, partialBytes);
+    }
     uint64_t windowBytes = stateBufferSize + scaleupReceiveBufferBytes + combineReceiveBufferBytes;
 
     if (rankNumPerServer == params.epWorldSize) {
@@ -3517,7 +3515,8 @@ public:
                                                    const at::Tensor& localStorageAddr, at::ScalarType sfDtype,
                                                    int64_t sfPacks, const at::Tensor& sfTableAddr,
                                                    int64_t numMaxTokensPerRank, int64_t commBufferSize,
-                                                   int64_t rankSize, int64_t ranksPerSupernode = 0);
+                                                   int64_t rankSize, int64_t ranksPerSupernode = 0,
+                                                   int64_t permWords = 0);
     static at::Tensor EngramFetchWait(const at::Tensor& context, const at::Tensor& fetched);
 
     // Stateless static method for training backward (graph-mode compatible).
@@ -3556,15 +3555,19 @@ public:
         int64_t epRankId, int64_t numExperts, int64_t numMaxTokensPerRank, at::Tensor& recvX,
         at::Tensor& recvSrcMetadata, const c10::optional<at::Tensor>& recvTopkWeightsOpt,
         const c10::optional<at::Tensor>& recvScalesOpt);
+    void CheckMoeLocalReduceTopology(int64_t epWorldSize, int64_t numMaxTokensPerRank, int64_t hidden,
+                                     int64_t numExperts, int64_t topK);
     void MoeEpCombine(const at::Tensor& x, const at::Tensor& topkIdx, const at::Tensor& recvSrcMetadata,
                       const at::Tensor& numRecvTokensPerExpert, const c10::optional<at::Tensor>& topkWeights,
-                      int64_t epWorldSize, int64_t epRankId, int64_t numExperts, int64_t numMaxTokensPerRank);
+                      int64_t epWorldSize, int64_t epRankId, int64_t numExperts, int64_t numMaxTokensPerRank,
+                      const c10::optional<at::Tensor>& numRecvTokensPerRank, bool allowMultipleReduction);
     CombineEpilogueTensorList MoeEpCombineEpilogue(const at::Tensor& x, const at::Tensor& topkIdx,
                                                    const at::Tensor& recvSrcMetadata,
                                                    const c10::optional<at::Tensor>& topkWeights, int64_t epWorldSize,
                                                    int64_t epRankId, int64_t numExperts, int64_t numMaxTokensPerRank,
                                                    at::Tensor& combinedX,
-                                                   const c10::optional<at::Tensor>& combinedTopkWeightsOpt);
+                                                   const c10::optional<at::Tensor>& combinedTopkWeightsOpt,
+                                                   bool allowMultipleReduction);
 
 private:
     void EnsureEngramContext(void* externalHostPtr = nullptr, int64_t externalBytes = 0, void* sfHostPtr = nullptr,
@@ -3831,6 +3834,13 @@ int64_t ElasticBuffer::ResolveTopoType(int64_t epWorldSize, int64_t rankNumPerSe
     return (epWorldSize / rankNumPerServer > 1) ? NETWORK_HYBRID : NETWORK_DIRECT;
 }
 
+void ElasticBuffer::CheckMoeLocalReduceTopology(int64_t epWorldSize, int64_t numMaxTokensPerRank, int64_t hidden,
+                                                int64_t numExperts, int64_t topK)
+{
+    TORCH_CHECK(moeCommAlg_ != MOE_COMM_ALG_CLOS_ONLY, "Combine Local Reduce requires comm_alg=auto.");
+    EnsureMoeContext({epWorldSize, numMaxTokensPerRank, hidden, numExperts, topK});
+}
+
 void ElasticBuffer::CheckExternalStorageUnchanged(const at::Tensor& storage, bool zeroCopy, bool localMode) const
 {
     const int64_t currentBytes = zeroCopy && storage.storage_offset() == 0 ?
@@ -4001,7 +4011,7 @@ ElasticBuffer::EngramFetchOutput ElasticBuffer::EngramFetch(const at::Tensor& co
 ElasticBuffer::EngramFetchTrainOutput ElasticBuffer::EngramFetchTrain(
     const at::Tensor& context, const at::Tensor& indices, int64_t hiddenSize, int64_t numEntries, int64_t dtypeEnum,
     const at::Tensor& localStorageAddr, at::ScalarType sfDtype, int64_t sfPacks, const at::Tensor& sfTableAddr,
-    int64_t numMaxTokensPerRank, int64_t commBufferSize, int64_t rankSize, int64_t ranksPerSupernode)
+    int64_t numMaxTokensPerRank, int64_t commBufferSize, int64_t rankSize, int64_t ranksPerSupernode, int64_t permWords)
 {
     const int32_t aclnnHiddenSize = ToEngramHiddenSize(hiddenSize);
     auto dtype = static_cast<at::ScalarType>(dtypeEnum);
@@ -4012,10 +4022,22 @@ ElasticBuffer::EngramFetchTrainOutput ElasticBuffer::EngramFetchTrain(
     TORCH_CHECK(sfDtype == at::kFloat || sfDtype == at::kFloat8_e8m0fnu,
                 "sf_dtype must be float32 or float8_e8m0fnu, got ", sfDtype);
     int64_t numTokens = indices.size(0);
+    // 请求数和末组结束位置 N 均须能用 int32 表示。
+    TORCH_CHECK(numTokens <= INT32_MAX, "num_tokens must not exceed INT32_MAX, got ", numTokens);
+    TORCH_CHECK(numMaxTokensPerRank > 0, "num_max_tokens_per_rank must be positive");
+    const int64_t maxR = numMaxTokensPerRank * rankSize;
+    constexpr int64_t defaultRanksPerSupernode = 128;
+    const int64_t directRanks = ranksPerSupernode > 0 ? ranksPerSupernode : defaultRanksPerSupernode;
+    TORCH_CHECK(maxR <= INT32_MAX, "training receive capacity must be in [1, INT32_MAX]");
+    if (permWords != 0) {
+        TORCH_CHECK(rankSize <= directRanks, "private Engram context requires the direct path");
+        const auto layout = Mc2Kernel::GetEngramRunLayout(numTokens, rankSize, maxR);
+        TORCH_CHECK(permWords > 0 && static_cast<uint64_t>(permWords) == layout.words,
+                    "invalid private Engram context size");
+    }
     auto fetched = at::empty({numTokens, hiddenSize}, at::TensorOptions().dtype(dtype).device(indices.device()));
     auto intOpts = at::TensorOptions().dtype(at::kInt).device(indices.device());
-    int64_t maxR = numMaxTokensPerRank * rankSize;
-    at::Tensor perm = at::zeros({numTokens}, intOpts);
+    at::Tensor perm = at::zeros({permWords == 0 ? numTokens : permWords}, intOpts);
     at::Tensor sendCounts = at::zeros({rankSize * SEND_COUNTS_ALIGN_FACTOR}, intOpts); // 32b对齐
     at::Tensor recvCounts = at::zeros({rankSize}, intOpts);
     at::Tensor recvLocalEntry = at::zeros({maxR}, intOpts);
@@ -4023,13 +4045,12 @@ ElasticBuffer::EngramFetchTrainOutput ElasticBuffer::EngramFetchTrain(
     auto sfOpts = at::TensorOptions().dtype(sfDtype).device(indices.device());
     at::Tensor fetchedSf = sfPacks > 0 ? at::empty({numTokens, sfPacks}, sfOpts) : at::empty({0}, sfOpts);
 
-    if (numTokens > 0) {
-        constexpr int64_t withGrad = 1;
-        int64_t zeroHybridMode = 0; // 训练不走推理分轨（hybrid_mode=0）
-        ACLNN_CMD(aclnnEngramFetch, context, indices, localStorageAddr, sfTableAddr, fetched, perm, sendCounts,
-                  recvCounts, recvLocalEntry, numRecv, fetchedSf, aclnnHiddenSize, numEntries, numMaxTokensPerRank,
-                  commBufferSize, withGrad, zeroHybridMode, ranksPerSupernode);
-    }
+    // 本地请求为空时仍需参与跨卡计数交换，并响应其他 rank 对本地表的请求。
+    constexpr int64_t withGrad = 1;
+    int64_t zeroHybridMode = 0; // 训练不走推理分轨（hybrid_mode=0）
+    ACLNN_CMD(aclnnEngramFetch, context, indices, localStorageAddr, sfTableAddr, fetched, perm, sendCounts, recvCounts,
+              recvLocalEntry, numRecv, fetchedSf, aclnnHiddenSize, numEntries, numMaxTokensPerRank, commBufferSize,
+              withGrad, zeroHybridMode, ranksPerSupernode);
     return std::make_tuple(fetched, fetchedSf, perm, sendCounts, recvCounts, recvLocalEntry, numRecv);
 }
 
@@ -4400,25 +4421,29 @@ Mc2Api::ElasticBuffer::DispatchEpilogueTensorList Mc2Api::ElasticBuffer::MoeEpDi
 void Mc2Api::ElasticBuffer::MoeEpCombine(const at::Tensor& x, const at::Tensor& topkIdx,
                                          const at::Tensor& recvSrcMetadata, const at::Tensor& numRecvTokensPerExpert,
                                          const c10::optional<at::Tensor>& topkWeights, int64_t epWorldSize,
-                                         int64_t epRankId, int64_t numExperts, int64_t numMaxTokensPerRank)
+                                         int64_t epRankId, int64_t numExperts, int64_t numMaxTokensPerRank,
+                                         const c10::optional<at::Tensor>& numRecvTokensPerRank,
+                                         bool allowMultipleReduction)
 {
     TORCH_CHECK(x.dim() == DIM_TWO, "x dims must be 2, but got ", x.dim());
     TORCH_CHECK(topkIdx.dim() == DIM_TWO, "topk_idx dims must be 2, but got ", topkIdx.dim());
     CheckMoeEpMetadataTensor(recvSrcMetadata, "recv_src_metadata", x.size(0), epWorldSize, topkIdx.numel(), x.device());
+    TORCH_CHECK(!numRecvTokensPerRank.has_value() || numRecvTokensPerRank->device() == x.device(),
+                "num_recv_tokens_per_rank must be on the same device as x.");
     EnsureMoeContext({epWorldSize, numMaxTokensPerRank, x.size(1), numExperts, topkIdx.size(1)});
     int64_t rankNumPerServer = ResolveRankNumPerServer(epWorldSize);
     int64_t topoType = ResolveTopoType(epWorldSize, rankNumPerServer);
 
-    c10::optional<at::Tensor> topkWeightsOpt = topkWeights;
-    ACLNN_CMD(aclnnMoeEpCombine, moeContextTensor_, x, topkIdx, recvSrcMetadata, numRecvTokensPerExpert, topkWeightsOpt,
-              epWorldSize, epRankId, numExperts, numMaxTokensPerRank, moeCclBufferSize_, topoType, rankNumPerServer,
-              moeCommAlg_);
+    ACLNN_CMD(aclnnMoeEpCombine, moeContextTensor_, x, topkIdx, recvSrcMetadata, numRecvTokensPerExpert, topkWeights,
+              numRecvTokensPerRank, epWorldSize, epRankId, numExperts, numMaxTokensPerRank, moeCclBufferSize_, topoType,
+              rankNumPerServer, moeCommAlg_, allowMultipleReduction);
 }
 
 Mc2Api::ElasticBuffer::CombineEpilogueTensorList Mc2Api::ElasticBuffer::MoeEpCombineEpilogue(
     const at::Tensor& x, const at::Tensor& topkIdx, const at::Tensor& recvSrcMetadata,
     const c10::optional<at::Tensor>& topkWeights, int64_t epWorldSize, int64_t epRankId, int64_t numExperts,
-    int64_t numMaxTokensPerRank, at::Tensor& combinedX, const c10::optional<at::Tensor>& combinedTopkWeightsOpt)
+    int64_t numMaxTokensPerRank, at::Tensor& combinedX, const c10::optional<at::Tensor>& combinedTopkWeightsOpt,
+    bool allowMultipleReduction)
 {
     TORCH_CHECK(x.dim() == DIM_TWO, "x dims must be 2, but got ", x.dim());
     TORCH_CHECK(topkIdx.dim() == DIM_TWO, "topk_idx dims must be 2, but got ", topkIdx.dim());
@@ -4433,7 +4458,7 @@ Mc2Api::ElasticBuffer::CombineEpilogueTensorList Mc2Api::ElasticBuffer::MoeEpCom
                                                at::empty({1}, combinedX.options().dtype(at::kFloat));
     ACLNN_CMD(aclnnMoeEpCombineEpilogue, moeContextTensor_, x, topkIdx, recvSrcMetadata, topkWeights, epWorldSize,
               epRankId, numExperts, numMaxTokensPerRank, moeCclBufferSize_, hasTopkWeights, topoType, rankNumPerServer,
-              moeCommAlg_, combinedX, combinedTopkWeightsTensor);
+              moeCommAlg_, allowMultipleReduction, combinedX, combinedTopkWeightsTensor);
 
     c10::optional<at::Tensor> combinedTopkWeightsOutput;
     if (hasTopkWeights) {
@@ -4475,13 +4500,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         .def_static("engram_fetch_train",
                     static_cast<Mc2Api::ElasticBuffer::EngramFetchTrainOutput (*)(
                         const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t, const at::Tensor&,
-                        at::ScalarType, int64_t, const at::Tensor&, int64_t, int64_t, int64_t, int64_t)>(
+                        at::ScalarType, int64_t, const at::Tensor&, int64_t, int64_t, int64_t, int64_t, int64_t)>(
                         &Mc2Api::ElasticBuffer::EngramFetchTrain),
                     pybind11::arg("context"), pybind11::arg("indices"), pybind11::arg("hidden_size"),
                     pybind11::arg("num_entries"), pybind11::arg("dtype"), pybind11::arg("local_storage_addr"),
                     pybind11::arg("sf_dtype"), pybind11::arg("sf_packs"), pybind11::arg("sf_table_addr"),
                     pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("comm_buffer_size"),
-                    pybind11::arg("rank_size"), pybind11::arg("ranks_per_supernode") = 0)
+                    pybind11::arg("rank_size"), pybind11::arg("ranks_per_supernode") = 0,
+                    pybind11::arg("perm_words") = 0)
         .def_static("engram_fetch_wait", &Mc2Api::ElasticBuffer::EngramFetchWait, pybind11::arg("context"),
                     pybind11::arg("fetched"))
         .def_static("engram_fetch_grad_op",
@@ -4506,8 +4532,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         .def("get_rank_size", &Mc2Api::ElasticBuffer::GetRankSize)
         .def("moe_ep_dispatch", &Mc2Api::ElasticBuffer::MoeEpDispatch)
         .def("moe_ep_dispatch_epilogue", &Mc2Api::ElasticBuffer::MoeEpDispatchEpilogue)
-        .def("moe_ep_combine", &Mc2Api::ElasticBuffer::MoeEpCombine)
-        .def("moe_ep_combine_epilogue", &Mc2Api::ElasticBuffer::MoeEpCombineEpilogue)
+        .def("check_moe_local_reduce_topology", &Mc2Api::ElasticBuffer::CheckMoeLocalReduceTopology)
+        .def("moe_ep_combine", &Mc2Api::ElasticBuffer::MoeEpCombine, pybind11::arg("x"), pybind11::arg("topk_idx"),
+             pybind11::arg("recv_src_metadata"), pybind11::arg("num_recv_tokens_per_expert"),
+             pybind11::arg("topk_weights"), pybind11::arg("ep_world_size"), pybind11::arg("ep_rank_id"),
+             pybind11::arg("num_experts"), pybind11::arg("num_max_tokens_per_rank"),
+             pybind11::arg("num_recv_tokens_per_rank") = pybind11::none(),
+             pybind11::arg("allow_multiple_reduction") = false)
+        .def("moe_ep_combine_epilogue", &Mc2Api::ElasticBuffer::MoeEpCombineEpilogue, pybind11::arg("x"),
+             pybind11::arg("topk_idx"), pybind11::arg("recv_src_metadata"), pybind11::arg("topk_weights"),
+             pybind11::arg("ep_world_size"), pybind11::arg("ep_rank_id"), pybind11::arg("num_experts"),
+             pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("combined_x"),
+             pybind11::arg("combined_topk_weights"), pybind11::arg("allow_multiple_reduction") = false)
         .def_static("get_engram_storage_size_hint", &Mc2Api::ElasticBuffer::GetEngramStorageSizeHint,
                     pybind11::arg("numEntries"), pybind11::arg("hiddenSize"), pybind11::arg("dtype") = at::kBFloat16);
 }

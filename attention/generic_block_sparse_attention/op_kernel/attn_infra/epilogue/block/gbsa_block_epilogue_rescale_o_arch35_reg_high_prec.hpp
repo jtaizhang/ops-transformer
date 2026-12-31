@@ -557,8 +557,8 @@ public:
     }
     // When qS can be copied from UB to GM continuously,
     // qS would be stored from reg to UB continuously.
-    __simd_vf__ inline void LogSumExpFuncQSAxisContinuous(__ubuf__ float* gmUb, __ubuf__ float* glUb,
-                                                          __ubuf__ float* lseUb, uint32_t row)
+    static __simd_vf__ inline void LogSumExpFuncQSAxisContinuous(__ubuf__ float* gmUb, __ubuf__ float* glUb,
+                                                                 __ubuf__ float* lseUb, uint32_t row)
     {
         // This vf works only when the rowNum in each AIV does not exceed 64
         using namespace AscendC::Reg;
@@ -579,8 +579,8 @@ public:
 
     // When qS cannot be copied from UB to GM continuously,
     // lse would be broadcasted and then stored from reg to UB continuously.
-    __simd_vf__ inline void LogSumExpFuncQSAxisIncontinuous(__ubuf__ float* gmUb, __ubuf__ float* glUb,
-                                                            __ubuf__ float* lseUb, uint32_t row)
+    static __simd_vf__ inline void LogSumExpFuncQSAxisIncontinuous(__ubuf__ float* gmUb, __ubuf__ float* glUb,
+                                                                   __ubuf__ float* lseUb, uint32_t row)
     {
         using namespace AscendC::Reg;
         RegTensor<float> gmRowwiseVreg0;
@@ -748,6 +748,9 @@ public:
         copyUbToGmO(gOTile, ubOTensor);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID4);
     }
+
+    // Union rescaleO entry points are defined in the companion Union header.
+#include "gbsa_block_epilogue_rescale_o_arch35_reg_high_prec_union.hpp"
 
 private:
     uint32_t loUbBufNum;
